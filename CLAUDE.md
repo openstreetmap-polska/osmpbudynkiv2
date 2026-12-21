@@ -143,6 +143,21 @@ per-tile `dataset_change_areas` rows all commit in one transaction; change areas
 are written **before** the delta, because they read the pre-update geometry of
 removed/modified rows out of the live table.
 
+**Gotcha — a refresh downloads *before* it takes `refresh_lock`, and its
+timeout covers the download.** `server::jobs::dataset_update` runs
+`update::fetch` (HEAD check, download, PRG's TERC) holding neither the lock
+nor a pool connection, then `update::apply` under the lock. GUGiK throttles
+each connection to ~0.55 MB/s (measured 2026-12-21), so a 2 GB snapshot is
+~1 h of the run. Under the lock, the second source's download queued behind
+the first one's whole refresh on a timeout clock that started at the tick, and
+BDOT10k timed out four days running without reaching staging. Three things:
+**(1)** the download polls `is_cancelled` (`download::download_file_cancellable`),
+so a timed-out job stops mid-transfer instead of finishing a file it then
+discards; **(2)** `update::Fetched` owns the file and deletes it on drop, because
+a file left in `download_dir` is *reused by name* on the next run, without
+fetching; **(3)** `config::DATASET_UPDATE_TIMEOUT_SECONDS` (4 h) has to outlast a
+*slow* download. A *stalled* one is the read timeout's job, not this one's.
+
 **Gotcha — `dataset_change_areas` is read by `/tiles`, and three numbers in
 three files have to stay ordered.** `server::tiles::agg_bin_ctes` LEFT JOINs it
 into every z5–z11 tile as a per-bin, per-source `ts_*` timestamp, which the

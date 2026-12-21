@@ -251,8 +251,8 @@ osm_lag_warn_seconds = 1800
 # A HEAD request compares the source's ETag/Last-Modified against the last
 # successful refresh first, so a daily poll costs one round-trip when the
 # publisher has not republished. The three refreshes also share a process-wide
-# lock so at most one runs at a time, since staging all three simultaneously
-# could exceed memory_limit.
+# lock so at most one stages, diffs and applies at a time, since staging all
+# three simultaneously could exceed memory_limit. Downloads are not under it.
 #
 # By default every job (this trio included) runs once immediately when the
 # server starts, then again every interval_seconds. Government snapshots are
@@ -260,23 +260,28 @@ osm_lag_warn_seconds = 1800
 # up right away), so running on every restart -- deploys, crashes -- is often
 # just wasted work against an unchanged snapshot. Set run_on_start = false
 # below to skip that first run and wait a full interval_seconds instead.
+#
+# The timeout covers the snapshot download, which runs before refresh_lock
+# (so the three download concurrently) and is most of the run: GUGiK serves
+# ~0.55 MB/s per connection (measured 2026-12-21), ~1 h for EGIB's 2 GB.
+# A stalled download fails on its own within minutes (the read timeout); this
+# only has to outlast a slow one that keeps making progress.
 [jobs.bdot10k_update]
 enabled = false
 interval_seconds = 86400
-timeout_seconds = 3600
+timeout_seconds = 14400
 run_on_start = false
 
 [jobs.egib_update]
 enabled = false
 interval_seconds = 86400
-timeout_seconds = 3600
+timeout_seconds = 14400
 run_on_start = false
 
-# PRG streams ~16 GML files out of a ~1.7GB zip, so it gets a longer timeout.
 [jobs.prg_update]
 enabled = false
 interval_seconds = 86400
-timeout_seconds = 7200
+timeout_seconds = 14400
 run_on_start = false
 
 # Drains the dirty-cell queue (populated by government dataset refreshes and

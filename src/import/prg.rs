@@ -15,14 +15,14 @@ use tracing::info;
 use zip::ZipArchive;
 
 use crate::config::{Config, CoordinateOrder};
-use crate::download::{download_file_as, download_file_as_quiet};
+use crate::download::download_file_cancellable;
 use crate::utils::format_duration;
 
 const PRG_DOWNLOAD_FILENAME: &str = "PRG-punkty_adresowe.zip";
 
 /// Resolved PRG input: the zip path, whether it was downloaded (vs.
 /// user-supplied), and the TERC mapping needed to parse it.
-type PreparedSource = (PathBuf, bool, Arc<HashMap<String, Terc>>);
+pub(crate) type PreparedSource = (PathBuf, bool, Arc<HashMap<String, Terc>>);
 
 /// Import PRG addresses (2021 GML schema) from a local zip file into the
 /// `prg_addresses` DuckDB table.
@@ -48,7 +48,8 @@ pub fn import(
 ) -> Result<()> {
     let total = std::time::Instant::now();
 
-    let (zip_path, was_downloaded, terc) = prepare_source(config, file, terc_file, url, true)?;
+    let (zip_path, was_downloaded, terc) =
+        prepare_source(config, file, terc_file, url, true, &|| false)?;
     let coordinate_order = resolve_coordinate_order(config, coordinate_order);
 
     let raw_table = "prg_addresses_raw";
@@ -96,6 +97,10 @@ pub fn import(
 /// Refresh `prg_addresses` from a fresh snapshot, reusing the import
 /// streaming path to build the staging table.
 ///
+/// Takes the inputs [`prepare_source`] produced, via `update::fetch`, which
+/// runs it before the dataset job takes `refresh_lock` and owns the zip's
+/// cleanup. So this neither downloads nor deletes anything.
+///
 /// `source_etag` is the validator observed by the caller's HEAD check (see
 /// `update::source_unchanged`), if any; it is threaded through unchanged to
 /// `dataset::refresh` so it lands in `dataset_refreshes.source_etag`.
@@ -105,27 +110,22 @@ pub fn import(
 /// before its apply transaction begins -- see `dataset::refresh`'s and
 /// `check_cancelled`'s doc comments for why cancellation is checked only
 /// there and not, e.g., mid-stream through `stream_gml_into`.
-#[allow(clippy::too_many_arguments)]
 pub fn update_prg(
     conn: &Connection,
     config: &Config,
-    file: Option<&Path>,
-    terc_file: Option<&Path>,
-    url: &str,
+    zip_path: &Path,
+    terc: &Arc<HashMap<String, Terc>>,
     coordinate_order: Option<CoordinateOrder>,
     source_etag: Option<&str>,
-    show_progress: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let (zip_path, was_downloaded, terc) =
-        prepare_source(config, file, terc_file, url, show_progress)?;
     let coordinate_order = resolve_coordinate_order(config, coordinate_order);
     let result = crate::update::dataset::refresh(
         conn,
         &crate::dataset::PRG,
         |c, target| {
             let raw = format!("{target}_raw");
-            stream_gml_into(c, &zip_path, &terc, &raw, coordinate_order)?;
+            stream_gml_into(c, zip_path, terc, &raw, coordinate_order)?;
             // PRG does not filter invalid geometry (that's bdot10k/egib-only,
             // see `crate::dataset::filter_invalid_geometry`), so
             // `materialize_into`'s `LoadStats` carries only the null-key and
@@ -135,9 +135,8 @@ pub fn update_prg(
         source_etag,
         is_cancelled,
     );
-    cleanup_if_downloaded(&zip_path, was_downloaded && config.cleanup_downloaded_files);
     if result.is_ok() {
-        store_teryt_units(conn, &terc);
+        store_teryt_units(conn, terc);
     }
     result.map(|_| ())
 }
@@ -181,26 +180,31 @@ fn store_teryt_units(conn: &Connection, terc: &HashMap<String, Terc>) {
 /// `teryt.file_path` in config > TERYT API download.
 ///
 /// Does not touch the database — this is pure "get the inputs ready" work
-/// shared by both `import` and `update_prg`.
+/// shared by both `import` and `update::fetch` (for `update_prg`), and the
+/// latter depends on that: it runs outside `refresh_lock`.
 ///
 /// Returns whether the zip was downloaded (vs. a user-supplied `--file`), so
-/// callers know whether it's theirs to delete once consumed.
-fn prepare_source(
+/// callers know whether it's theirs to delete once consumed. `is_cancelled`
+/// is polled by the zip download (see `download_file_cancellable`).
+pub(crate) fn prepare_source(
     config: &Config,
     file: Option<&Path>,
     terc_file: Option<&Path>,
     url: &str,
     show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<PreparedSource> {
     let (zip_path, was_downloaded) = match file {
         Some(p) => (PathBuf::from(p), false),
         None => {
             info!(url, "Downloading PRG data");
-            let path = if show_progress {
-                download_file_as(url, &config.download_dir(), PRG_DOWNLOAD_FILENAME)
-            } else {
-                download_file_as_quiet(url, &config.download_dir(), PRG_DOWNLOAD_FILENAME)
-            }
+            let path = download_file_cancellable(
+                url,
+                &config.download_dir(),
+                Some(PRG_DOWNLOAD_FILENAME),
+                show_progress,
+                is_cancelled,
+            )
             .context("Failed to download PRG data")?;
             (path, true)
         }

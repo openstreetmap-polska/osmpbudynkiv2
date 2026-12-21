@@ -8,12 +8,21 @@ use crate::dataset::DatasetSpec;
 use crate::server::jobs::{Job, JobContext};
 use crate::utils::format_duration;
 
-/// Serializes the three dataset refreshes against each other.
+/// Serializes the database half of the three dataset refreshes against each
+/// other.
 ///
 /// The scheduler's supervisor only guarantees no overlap *per job*, so
 /// without this all three could stage ~16M rows simultaneously against the
 /// configured `memory_limit`. They are not latency-sensitive, so running
 /// them one at a time costs nothing that matters.
+///
+/// **The download is not under it, and must not be.** A snapshot download is
+/// network-bound and uses no DuckDB memory, and it is most of a refresh's
+/// run: ~1 h for a 2 GB snapshot at the ~0.55 MB/s GUGiK serves each
+/// connection (measured 2026-12-21). Under the lock, the second and third
+/// sources' downloads queued behind the first one's whole refresh, on a
+/// supervisor timeout clock that started at the scheduled tick, and BDOT10k
+/// timed out four days running (2026-12-18..21) without reaching staging.
 fn refresh_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -21,15 +30,14 @@ fn refresh_lock() -> &'static Mutex<()> {
 
 /// Background job that refreshes one government dataset from a fresh snapshot.
 ///
-/// Delegates to [`crate::update::run`], passing `&|| ctx.is_cancelled()`
-/// through to whichever update function the matched source needs it
-/// (`dataset::refresh` for `Bdot10k`/`Egib`, `import::prg::update_prg` for
-/// `Prg`). Both poll it -- alongside the process-global shutdown flag -- at
-/// well-defined points before their apply transaction begins (see
-/// `update::dataset::refresh`'s doc comment), so a supervisor timeout on a
+/// Runs [`crate::update::fetch`] (the HEAD check and the download) before
+/// taking [`refresh_lock`] and [`crate::update::apply`] (stage, diff, apply)
+/// under it, passing `&|| ctx.is_cancelled()` to both. The download polls it
+/// per chunk, and `dataset::refresh` at well-defined points before its apply
+/// transaction begins (see its doc comment), so a supervisor timeout on a
 /// long-running refresh actually stops it instead of only being recorded
-/// after the fact once the whole staging + diff + apply sequence has already
-/// run to completion on its own.
+/// after the fact once the whole sequence has already run to completion on
+/// its own.
 pub struct DatasetUpdateJob {
     spec: &'static DatasetSpec,
     name: &'static str,
@@ -60,15 +68,38 @@ impl Job for DatasetUpdateJob {
     }
 
     fn run(&self, ctx: &JobContext) -> Result<()> {
+        let is_cancelled = || ctx.is_cancelled();
+
+        // The fetch first, outside the lock (see `refresh_lock`). It holds a
+        // pool connection only for the one-row read of the stored validator,
+        // never across the download.
+        let stored_etag = {
+            let conn = ctx
+                .pool
+                .get()
+                .context("failed to acquire pool connection")?;
+            crate::update::stored_etag(&conn, self.spec.name)
+        };
+        let fetch_started = Instant::now();
+        let fetched = crate::update::fetch(
+            self.source(),
+            stored_etag.as_deref(),
+            &ctx.config,
+            &ctx.config.download_urls,
+            false,
+            &is_cancelled,
+        )?;
+        let fetch_elapsed = fetch_started.elapsed();
+
         // Poisoning only means a previous refresh panicked; the lock guards
         // memory headroom, not shared state, so recovering is correct.
         //
-        // The wait is logged separately from the run. All three refreshes
-        // start together and the supervisor's timeout clock runs while one
-        // queues here, so a job's duration alone cannot tell a slow refresh
-        // from one that sat behind another source's apply until its own
-        // timeout cancelled it (bdot10k and prg behind a 3 h EGIB apply,
-        // 2026-11-10).
+        // The wait is logged separately from the run, and so is the fetch.
+        // All three refreshes start together and the supervisor's timeout
+        // clock runs through both, so a job's duration alone cannot tell a
+        // slow refresh from a slow download, or from one that sat behind
+        // another source's apply until its own timeout cancelled it (bdot10k
+        // and prg behind a 3 h EGIB apply, 2026-11-10).
         let queued = Instant::now();
         let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
         let waited = queued.elapsed();
@@ -85,22 +116,16 @@ impl Job for DatasetUpdateJob {
         // it is. Taken after a failure too, which is when it matters most.
         tracing::info!(
             job = self.name,
+            fetched = %format_duration(fetch_elapsed),
             waited = %format_duration(waited),
             duckdb_memory = %crate::db_memory::summary_or_note(&conn),
             "DuckDB memory before refresh"
         );
-        let result = crate::update::run(
-            &conn,
-            &ctx.kv,
-            self.source(),
-            &ctx.config,
-            &ctx.config.download_urls,
-            false,
-            &|| ctx.is_cancelled(),
-        );
+        let result = crate::update::apply(&conn, fetched, &ctx.config, &is_cancelled);
         tracing::info!(
             job = self.name,
             ok = result.is_ok(),
+            fetched = %format_duration(fetch_elapsed),
             waited = %format_duration(waited),
             elapsed = %format_duration(started.elapsed()),
             duckdb_memory = %crate::db_memory::summary_or_note(&conn),

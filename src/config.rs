@@ -581,6 +581,18 @@ pub struct JobsConfig {
     pub building_types_update: JobConfig,
 }
 
+/// The default `timeout_seconds` of all three dataset refresh jobs: 4 h.
+///
+/// The timeout covers the snapshot download, which is most of the run and is
+/// set by GUGiK's throttle, not by us: ~0.55 MB/s per connection measured
+/// 2026-12-21, so ~50 min for BDOT10k's 1.72 GB and ~60 min for EGIB's 2.03
+/// GB, against ~35 min the same week. Staging, diff and apply add ~5–10 min,
+/// plus whatever wait for `refresh_lock` another source's database half
+/// costs. 4 h leaves room for the throttle to tighten further, and is still
+/// far inside the daily interval. A download that *stalls* is not what this
+/// bounds: the download client's read timeout fails it within minutes.
+pub const DATASET_UPDATE_TIMEOUT_SECONDS: u64 = 4 * 3600;
+
 impl Default for JobsConfig {
     fn default() -> Self {
         // Government snapshots are republished irregularly, so a daily poll
@@ -596,10 +608,9 @@ impl Default for JobsConfig {
             retention_prune: RetentionPruneConfig::default(),
             backup: BackupConfig::default(),
             health_log: HealthLogConfig::default(),
-            bdot10k_update: daily(3600),
-            egib_update: daily(3600),
-            // PRG streams ~16 GML files out of a ~1.7GB zip, so it needs longer.
-            prg_update: daily(7200),
+            bdot10k_update: daily(DATASET_UPDATE_TIMEOUT_SECONDS),
+            egib_update: daily(DATASET_UPDATE_TIMEOUT_SECONDS),
+            prg_update: daily(DATASET_UPDATE_TIMEOUT_SECONDS),
             match_refresh: MatchRefreshConfig::default(),
             tile_refresh: TileRefreshConfig::default(),
             match_reconcile: MatchReconcileConfig::default(),
@@ -1228,15 +1239,15 @@ max_age_days = 2
         let config = load_config(None).unwrap();
         assert!(config.jobs.bdot10k_update.enabled);
         assert_eq!(config.jobs.bdot10k_update.interval_seconds, 86400);
-        assert_eq!(config.jobs.bdot10k_update.timeout_seconds, 3600);
+        assert_eq!(config.jobs.bdot10k_update.timeout_seconds, 14400);
         assert!(config.jobs.bdot10k_update.run_on_start);
         assert!(config.jobs.egib_update.enabled);
         assert_eq!(config.jobs.egib_update.interval_seconds, 86400);
-        assert_eq!(config.jobs.egib_update.timeout_seconds, 3600);
+        assert_eq!(config.jobs.egib_update.timeout_seconds, 14400);
         assert!(config.jobs.egib_update.run_on_start);
         assert!(config.jobs.prg_update.enabled);
         assert_eq!(config.jobs.prg_update.interval_seconds, 86400);
-        assert_eq!(config.jobs.prg_update.timeout_seconds, 7200);
+        assert_eq!(config.jobs.prg_update.timeout_seconds, 14400);
         assert!(config.jobs.prg_update.run_on_start);
     }
 

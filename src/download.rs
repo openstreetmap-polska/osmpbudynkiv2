@@ -40,9 +40,10 @@ const DOWNLOAD_RUNTIME_WORKER_THREADS: usize = 4;
 /// downloads sharing that runtime would serialise on file I/O; multi-thread
 /// lets them actually overlap. This matters because several jobs can
 /// download concurrently: the `refresh_lock` in
-/// `server::jobs::dataset_update` does NOT cover `osm_update`, so a
-/// government-dataset refresh and the OSM replication catch-up can both be
-/// downloading through this runtime at once. `rt-multi-thread` is already
+/// `server::jobs::dataset_update` covers neither `osm_update` nor any
+/// dataset refresh's download (each fetches its snapshot before taking the
+/// lock), so the three government snapshots and the OSM replication
+/// catch-up can all be downloading through this runtime at once. `rt-multi-thread` is already
 /// enabled for the `tokio` dependency in `Cargo.toml` (verified), so no
 /// `Cargo.toml` change is needed to use `Builder::new_multi_thread()` here.
 ///
@@ -96,7 +97,7 @@ fn download_runtime() -> &'static Runtime {
 /// sequential downloads an `osm_update` run makes, instead of every single
 /// one paying a fresh TCP+TLS handshake and rustls root-store build. See
 /// [`download_runtime`]'s doc comment for why several downloads can be
-/// concurrent (`refresh_lock` does not cover `osm_update`), which is also
+/// concurrent (`refresh_lock` covers no download at all), which is also
 /// why a plain `Client`, not a `Mutex<Client>`, is the right shape here.
 fn download_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -143,17 +144,66 @@ fn build_download_client(read_timeout: std::time::Duration) -> reqwest::Result<r
 /// Download a file from `url` to `dest_dir`, returning the path to the downloaded file.
 /// Uses exponential backoff on failure.
 pub fn download_file(url: &str, dest_dir: &Path) -> Result<PathBuf> {
-    download_file_impl(url, dest_dir, true)
+    download_file_impl(url, dest_dir, true, &never_cancelled)
 }
 
 /// Same as [`download_file`], but without a progress bar. For callers that
 /// download many small files in a loop (e.g. OSM replication diffs), where a
 /// bar per file is just noise rather than useful progress.
 pub fn download_file_quiet(url: &str, dest_dir: &Path) -> Result<PathBuf> {
-    download_file_impl(url, dest_dir, false)
+    download_file_impl(url, dest_dir, false, &never_cancelled)
 }
 
-fn download_file_impl(url: &str, dest_dir: &Path, show_progress: bool) -> Result<PathBuf> {
+/// [`download_file`] (`file_name` `None`) or [`download_file_as`]
+/// (`Some`), for a caller that can be cancelled while the transfer runs.
+///
+/// `is_cancelled` is polled once per received chunk and before every retry,
+/// alongside the process-global shutdown flag the other entry points already
+/// honour. A cancelled download fails with [`DOWNLOAD_CANCELLED_MESSAGE`] and
+/// leaves nothing behind, exactly as a failed one does.
+///
+/// This exists for the dataset refresh jobs. A government snapshot is 1.7–2
+/// GB served at ~0.55 MB/s per connection (measured 2026-12-21), so its
+/// download is most of the job's run. Before this, a job whose supervisor
+/// timeout fired mid-transfer kept downloading for up to an hour, only to
+/// discard the file at `dataset::refresh`'s first cancellation check.
+pub fn download_file_cancellable(
+    url: &str,
+    dest_dir: &Path,
+    file_name: Option<&str>,
+    show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
+    match file_name {
+        Some(name) => download_file_as_impl(url, dest_dir, name, show_progress, is_cancelled),
+        None => download_file_impl(url, dest_dir, show_progress, is_cancelled),
+    }
+}
+
+/// The error a download stopped by its caller's `is_cancelled` fails with.
+pub const DOWNLOAD_CANCELLED_MESSAGE: &str = "Download cancelled (job cancelled)";
+
+fn never_cancelled() -> bool {
+    false
+}
+
+/// Stop a download nobody is going to use: the process is shutting down, or
+/// the caller was cancelled. Both bail with an `Err`, so a download abandoned
+/// part-way is a failed download, never a silently-accepted partial one.
+fn check_stop(is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+    crate::shutdown::check_requested()?;
+    if is_cancelled() {
+        anyhow::bail!(DOWNLOAD_CANCELLED_MESSAGE);
+    }
+    Ok(())
+}
+
+fn download_file_impl(
+    url: &str,
+    dest_dir: &Path,
+    show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
     let file_name = url
         .rsplit('/')
         .next()
@@ -178,6 +228,7 @@ fn download_file_impl(url: &str, dest_dir: &Path, show_progress: bool) -> Result
         url,
         &dest_path,
         show_progress,
+        is_cancelled,
     ))?;
 
     Ok(dest_path)
@@ -186,7 +237,7 @@ fn download_file_impl(url: &str, dest_dir: &Path, show_progress: bool) -> Result
 /// Download a file from `url` to `dest_dir` with an explicit `file_name`.
 /// Useful when the URL doesn't contain a clean filename (e.g. query-string URLs).
 pub fn download_file_as(url: &str, dest_dir: &Path, file_name: &str) -> Result<PathBuf> {
-    download_file_as_impl(url, dest_dir, file_name, true)
+    download_file_as_impl(url, dest_dir, file_name, true, &never_cancelled)
 }
 
 /// Same as [`download_file_as`], but without a progress bar. For callers
@@ -194,7 +245,7 @@ pub fn download_file_as(url: &str, dest_dir: &Path, file_name: &str) -> Result<P
 /// mapping refreshes), where a redrawn bar just spams the log. See
 /// [`download_file_quiet`].
 pub fn download_file_as_quiet(url: &str, dest_dir: &Path, file_name: &str) -> Result<PathBuf> {
-    download_file_as_impl(url, dest_dir, file_name, false)
+    download_file_as_impl(url, dest_dir, file_name, false, &never_cancelled)
 }
 
 fn download_file_as_impl(
@@ -202,6 +253,7 @@ fn download_file_as_impl(
     dest_dir: &Path,
     file_name: &str,
     show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf> {
     let dest_path = dest_dir.join(file_name);
 
@@ -223,6 +275,7 @@ fn download_file_as_impl(
         url,
         &dest_path,
         show_progress,
+        is_cancelled,
     ))?;
 
     Ok(dest_path)
@@ -233,17 +286,21 @@ async fn download_with_retry(
     url: &str,
     dest_path: &Path,
     show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut last_error = None;
 
     for attempt in 1..=MAX_RETRIES {
+        // Before the first attempt too: a caller cancelled before the
+        // transfer even starts must not open a multi-GB response.
+        check_stop(is_cancelled)?;
         if show_progress {
             info!(url, attempt, "Downloading");
         } else {
             debug!(url, attempt, "Downloading");
         }
 
-        match do_download(client, url, dest_path, show_progress).await {
+        match do_download(client, url, dest_path, show_progress, is_cancelled).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::warn!(attempt, error = %e, "Download failed");
@@ -262,14 +319,12 @@ async fn download_with_retry(
                     // Checked BEFORE the backoff sleep, not after: a
                     // government snapshot download is multi-GB, so a failed
                     // attempt can itself have taken a long time, and by then
-                    // a shutdown may already be pending. Without this check
-                    // here, Ctrl+C during that window would still sit
+                    // a shutdown or a cancellation may already be pending.
+                    // Without this check here, either would still sit
                     // through up to 2^attempt seconds of backoff before even
-                    // starting the next (doomed) attempt. Bails with an Err,
-                    // matching `import::osm::import`'s `check_shutdown`
-                    // convention -- a download abandoned mid-retry is a
-                    // failed download, not a silently-accepted partial one.
-                    crate::shutdown::check_requested()?;
+                    // starting the next (doomed) attempt. A cancelled
+                    // attempt lands here too, and is never retried.
+                    check_stop(is_cancelled)?;
                     let delay = std::time::Duration::from_secs(2u64.pow(attempt));
                     tokio::time::sleep(delay).await;
                 }
@@ -309,6 +364,7 @@ async fn do_download(
     url: &str,
     dest_path: &Path,
     show_progress: bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let response = client.get(url).send().await?.error_for_status()?;
 
@@ -366,7 +422,7 @@ async fn do_download(
     // and hand back as a "complete" download on the next run. Streaming to a
     // temp name means `dest_path` only ever holds a complete, flushed file.
     let temp_path = temp_dest_path(dest_path);
-    match write_response_to_file(&temp_path, response, pb.as_ref()).await {
+    match write_response_to_file(&temp_path, response, pb.as_ref(), is_cancelled).await {
         Ok(()) => {
             std::fs::rename(&temp_path, dest_path)
                 .with_context(|| format!("Failed to move {temp_path:?} to {dest_path:?}"))?;
@@ -404,6 +460,7 @@ async fn write_response_to_file(
     temp_path: &Path,
     response: reqwest::Response,
     pb: Option<&ProgressBar>,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let file = std::fs::File::create(temp_path)
         .with_context(|| format!("Failed to create {temp_path:?}"))?;
@@ -411,8 +468,9 @@ async fn write_response_to_file(
     let mut stream = response.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
-        // A government snapshot is multi-GB; without this, Ctrl+C during the
-        // transfer would do nothing until the whole thing finished. Bails
+        // A government snapshot is multi-GB; without this, Ctrl+C or a job
+        // timeout during the transfer would do nothing until the whole thing
+        // finished. Bails
         // with an Err rather than returning as if the download had
         // succeeded -- the caller (`do_download`) treats that exactly like
         // any other failed attempt: the temp file this function has been
@@ -421,7 +479,7 @@ async fn write_response_to_file(
         // for why that matters with a concurrent prefetcher), and the
         // caller sees a genuine error instead of silently keeping a
         // truncated "successful" download.
-        crate::shutdown::check_requested()?;
+        check_stop(is_cancelled)?;
         let chunk = chunk.context("Error reading download stream")?;
         writer
             .write_all(&chunk)
@@ -498,7 +556,9 @@ mod tests {
         // download_file uses block_on internally; call do_download directly to avoid nested runtime
         let client = reqwest::Client::new();
         let dest = tmp.path().join("testfile.bin");
-        do_download(&client, &url, &dest, true).await.unwrap();
+        do_download(&client, &url, &dest, true, &never_cancelled)
+            .await
+            .unwrap();
         std::fs::read(&dest).unwrap()
     }
 
@@ -779,7 +839,9 @@ mod tests {
         let dest = tmp.path().join("ok.bin");
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/ok.bin");
-        do_download(&client, &url, &dest, false).await.unwrap();
+        do_download(&client, &url, &dest, false, &never_cancelled)
+            .await
+            .unwrap();
 
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(
@@ -822,7 +884,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/truncated.bin");
-        let result = do_download(&client, &url, &dest, false).await;
+        let result = do_download(&client, &url, &dest, false, &never_cancelled).await;
 
         assert!(
             result.is_err(),
@@ -883,7 +945,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             TEST_HANG_BOUND,
-            do_download(&client, &format!("http://{addr}/state.txt"), &dest, false),
+            do_download(
+                &client,
+                &format!("http://{addr}/state.txt"),
+                &dest,
+                false,
+                &never_cancelled,
+            ),
         )
         .await
         .expect("a server sending no response headers must not hang the download");
@@ -909,6 +977,7 @@ mod tests {
                 &format!("http://{addr}/snapshot.bin"),
                 &dest,
                 false,
+                &never_cancelled,
             ),
         )
         .await
@@ -956,7 +1025,13 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             TEST_HANG_BOUND,
-            do_download(&client, &format!("http://{addr}/slow.bin"), &dest, false),
+            do_download(
+                &client,
+                &format!("http://{addr}/slow.bin"),
+                &dest,
+                false,
+                &never_cancelled,
+            ),
         )
         .await
         .unwrap()
@@ -968,5 +1043,116 @@ mod tests {
              this test cannot tell a read timeout from a total one"
         );
         assert_eq!(std::fs::read(&dest).unwrap(), CHUNK.repeat(CHUNKS));
+    }
+
+    // --- Cancellation (`download_file_cancellable`) ---
+
+    /// Serves `chunks` chunks of `chunk`, one every `gap`, on one connection,
+    /// and counts the connections it accepted.
+    async fn spawn_trickling_server(
+        chunks: usize,
+        chunk: &'static [u8],
+        gap: std::time::Duration,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.readable().await;
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        chunks * chunk.len()
+                    );
+                    let _ =
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, headers.as_bytes()).await;
+                    for _ in 0..chunks {
+                        tokio::time::sleep(gap).await;
+                        if tokio::io::AsyncWriteExt::write_all(&mut stream, chunk)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// A job whose timeout fires mid-transfer must stop downloading at once,
+    /// not finish a file that will be thrown away (2026-12-18..21: up to an
+    /// hour of a ~2 GB snapshot each day, discarded before staging). And it
+    /// must leave nothing a later run could mistake for a complete snapshot.
+    #[tokio::test]
+    async fn a_cancelled_download_stops_mid_transfer_and_leaves_nothing_behind() {
+        const CHUNKS: usize = 200;
+        const GAP: std::time::Duration = std::time::Duration::from_millis(20);
+        let (addr, accepted) = spawn_trickling_server(CHUNKS, b"0123456789abcdef", GAP).await;
+
+        let client = build_download_client(TEST_READ_TIMEOUT).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("snapshot.parquet");
+        let started = std::time::Instant::now();
+        let cancel_after = std::time::Duration::from_millis(300);
+        let is_cancelled = || started.elapsed() > cancel_after;
+
+        let result = tokio::time::timeout(
+            TEST_HANG_BOUND,
+            download_with_retry(
+                &client,
+                &format!("http://{addr}/snapshot.parquet"),
+                &dest,
+                false,
+                &is_cancelled,
+            ),
+        )
+        .await
+        .expect("a cancelled download must not hang");
+
+        let err = result.expect_err("a cancelled download must fail, not succeed");
+        assert_eq!(err.to_string(), DOWNLOAD_CANCELLED_MESSAGE);
+        assert!(
+            started.elapsed() < GAP * CHUNKS as u32 / 2,
+            "the download must stop when cancelled, not run to the end \
+             (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "a cancelled attempt must not be retried"
+        );
+        assert!(!dest.exists());
+        assert_eq!(part_files_in(tmp.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_before_it_starts_sends_no_request() {
+        let (addr, accepted) =
+            spawn_trickling_server(1, b"x", std::time::Duration::from_millis(1)).await;
+        let client = build_download_client(TEST_READ_TIMEOUT).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("snapshot.parquet");
+
+        let err = download_with_retry(
+            &client,
+            &format!("http://{addr}/snapshot.parquet"),
+            &dest,
+            false,
+            &|| true,
+        )
+        .await
+        .expect_err("a cancelled download must fail");
+
+        assert_eq!(err.to_string(), DOWNLOAD_CANCELLED_MESSAGE);
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        assert!(!dest.exists());
     }
 }
